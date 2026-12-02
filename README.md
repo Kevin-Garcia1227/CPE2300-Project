@@ -8,4 +8,5 @@ to send a request.
 
 Requests move to the servers in round-robin order, skipping full queues.
 Each red dot under a server represents one of its four queue slots in use.
-While there is queued work, one request completes every 120 display frames.
+Each server processes its own queue, taking 120 display frames per request.
+The lower stripe is yellow while the server is busy and green when it is idle.
