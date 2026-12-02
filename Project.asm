@@ -8,6 +8,7 @@
 .equ WHITE,    1
 .equ BLACK,    0
 .equ GREEN,    3
+.equ YELLOW,   5
 .equ REQUEST_COLOR, 2
 
 .equ SERVER_COUNT,   3
@@ -21,7 +22,7 @@
 .equ REQUEST_RADIUS,  3
 .equ QUEUE_RADIUS,    2
 .equ QUEUE_SPACING,   5
-.equ RECTANGLE_COUNT, 13
+.equ RECTANGLE_COUNT, 10
 
 .data
 .align 2
@@ -39,13 +40,10 @@ rectangles:
     .word 52, 48, 23, 32, BLACK
     .word 90, 48, 23, 32, BLACK
 
-    # Green stripes
+    # Fixed upper stripes. The lower stripes show each server's status.
     .word 14, 55, 23, 2, GREEN
-    .word 14, 65, 23, 2, GREEN
     .word 52, 55, 23, 2, GREEN
-    .word 52, 65, 23, 2, GREEN
     .word 90, 55, 23, 2, GREEN
-    .word 90, 65, 23, 2, GREEN
 
 # Three-pixel-wide, five-pixel-high font.
 # Glyph indices: S=0, E=1, R=2, V=3, space=4, 1=5, 2=6, 3=7.
@@ -72,10 +70,8 @@ queue_counts:
     .word 0, 0, 0
 next_server:
     .word 0
-next_service_server:
-    .word 0
 service_elapsed:
-    .word 0
+    .word 0, 0, 0            # Elapsed processing frames for each server.
 r_held:
     .word 0
 pending_requests:
@@ -91,12 +87,13 @@ request_position:
 main:
 frame_loop:
     jal ra, poll_request_key
+    # Process existing requests before adding arrivals for this frame.
     jal ra, service_queues
     jal ra, update_request
     jal ra, try_start_request
 
     jal ra, draw_static_scene
-    jal ra, draw_queued_requests
+    jal ra, draw_server_status
     jal ra, draw_active_request
     jal ra, present_screen
     j frame_loop
@@ -216,43 +213,30 @@ request_move_left:
     sw t5, 0(t2)
     ret
 
-# Complete one request every SERVICE_FRAMES frames while queues have work.
+# Advance each busy server's timer. Empty queues already have a reset timer.
 service_queues:
-    la t0, next_service_server
-    lw t1, 0(t0)
-    la t2, queue_counts
-    li t5, SERVER_COUNT
-    li t6, SERVER_COUNT
-find_busy_server:
-    slli t3, t1, 2
-    add t3, t2, t3
-    lw t4, 0(t3)
-    bnez t4, count_service_frame
-    addi t1, t1, 1
-    remu t1, t1, t6
-    addi t5, t5, -1
-    bnez t5, find_busy_server
-    la t2, service_elapsed
-    sw zero, 0(t2)
-    ret
-
-count_service_frame:
-    la t2, service_elapsed
-    lw t5, 0(t2)
+    la t0, queue_counts
+    la t1, service_elapsed
+    li t2, SERVER_COUNT
+    li t3, SERVICE_FRAMES
+service_server_loop:
+    lw t4, 0(t0)
+    beqz t4, service_next_server
+    lw t5, 0(t1)
     addi t5, t5, 1
-    li t6, SERVICE_FRAMES
-    bge t5, t6, complete_request
-    sw t5, 0(t2)
-    ret
+    blt t5, t3, save_service_timer
 
-complete_request:
-    sw zero, 0(t2)
+    # The next request can start immediately if this server still has work.
     addi t4, t4, -1
-    sw t4, 0(t3)
-    addi t1, t1, 1
-    li t6, SERVER_COUNT
-    remu t1, t1, t6
-    sw t1, 0(t0)
+    sw t4, 0(t0)
+    li t5, 0
+save_service_timer:
+    sw t5, 0(t1)
+service_next_server:
+    addi t0, t0, 4
+    addi t1, t1, 4
+    addi t2, t2, -1
+    bnez t2, service_server_loop
     ret
 
 # Clear each frame so moving requests leave no old pixels behind.
@@ -304,7 +288,8 @@ label_loop:
     addi sp, sp, 16
     ret
 
-draw_queued_requests:
+# Draw each server's lower status stripe and queued request dots.
+draw_server_status:
     addi sp, sp, -16
     sw ra, 12(sp)
     sw s0, 8(sp)
@@ -321,11 +306,22 @@ queue_server_loop:
     la t1, queue_counts
     add t1, t1, t0
     lw s1, 0(t1)              # Number of dots to draw.
-    beqz s1, queue_next_server
 
     la t1, server_x
     add t1, t1, t0
     lw s2, 0(t1)
+
+    addi a0, s2, -11          # Left edge of the server.
+    li a1, 65                 # Lower stripe.
+    li a2, 23
+    li a3, 2
+    li a4, GREEN
+    beqz s1, draw_status_stripe
+    li a4, YELLOW
+draw_status_stripe:
+    jal ra, draw_rectangle
+
+    beqz s1, queue_next_server
     addi s2, s2, -7           # First dot sits left of the server's center.
 
 queue_dot_loop:
