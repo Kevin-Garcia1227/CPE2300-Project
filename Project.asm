@@ -14,6 +14,7 @@
 .equ SERVER_COUNT,   3
 .equ MAX_QUEUE,      4
 .equ SERVICE_FRAMES, 120
+.equ REQUEST_SLOT_SIZE, 12
 
 .equ REQUEST_START_X, 63
 .equ REQUEST_START_Y, 7
@@ -68,6 +69,8 @@ server_x:
 
 queue_counts:
     .word 0, 0, 0
+reserved_counts:
+    .word 0, 0, 0            # Incoming requests per server.
 next_server:
     .word 0
 service_elapsed:
@@ -76,10 +79,16 @@ r_held:
     .word 0
 pending_requests:
     .word 0
-request_target:
-    .word -1                 # Server index, or -1 while the route is idle.
-request_position:
-    .word 0, 0               # x, y
+
+# Six movement slots. Each holds a server index (-1 if free), x, and y.
+request_slots:
+    .word -1, 0, 0
+    .word -1, 0, 0
+    .word -1, 0, 0
+    .word -1, 0, 0
+    .word -1, 0, 0
+    .word -1, 0, 0
+request_slots_end:
 
 .text
 .globl main
@@ -89,12 +98,12 @@ frame_loop:
     jal ra, poll_request_key
     # Process existing requests before adding arrivals for this frame.
     jal ra, service_queues
-    jal ra, update_request
+    jal ra, update_requests
     jal ra, try_start_request
 
     jal ra, draw_static_scene
     jal ra, draw_server_status
-    jal ra, draw_active_request
+    jal ra, draw_active_requests
     jal ra, present_screen
     j frame_loop
 
@@ -122,96 +131,119 @@ release_r:
     sw zero, 0(t0)
     ret
 
-# Take the next pending request when the route is free.
-# Skip full queues and discard the request if all servers are full.
+# Wait for a free movement slot, then assign the next pending request.
+# Skip servers whose queue slots are all occupied or reserved.
 try_start_request:
-    la t0, request_target
+    la t0, pending_requests
     lw t1, 0(t0)
-    bgez t1, start_request_done
+    beqz t1, start_request_done
 
-    la t1, pending_requests
-    lw t2, 0(t1)
-    beqz t2, start_request_done
-    addi t2, t2, -1
-    sw t2, 0(t1)
+    la a0, request_slots
+    la t2, request_slots_end
+find_free_slot:
+    lw t3, 0(a0)
+    bltz t3, assign_request
+    addi a0, a0, REQUEST_SLOT_SIZE
+    bne a0, t2, find_free_slot
+    ret
 
-    la t1, next_server
-    lw t2, 0(t1)
-    la t3, queue_counts
-    li t4, SERVER_COUNT      # Number of servers left to check.
-    li t5, SERVER_COUNT
+assign_request:
+    # Consume the press even if all three servers are full.
+    addi t1, t1, -1
+    sw t1, 0(t0)
+
+    la t0, next_server
+    lw t1, 0(t0)
+    li t2, SERVER_COUNT      # Number of servers left to check.
+    li t3, SERVER_COUNT
+    la t4, queue_counts
+    la t5, reserved_counts
+    li a1, MAX_QUEUE
 find_open_server:
-    slli t6, t2, 2
-    add t6, t3, t6
-    lw t6, 0(t6)
-    slti t6, t6, MAX_QUEUE
-    bnez t6, start_request
-    addi t2, t2, 1
-    remu t2, t2, t5
-    addi t4, t4, -1
-    bnez t4, find_open_server
+    slli t6, t1, 2
+    add a2, t4, t6
+    lw a2, 0(a2)
+    add a3, t5, t6
+    lw a4, 0(a3)
+    add a2, a2, a4
+    blt a2, a1, start_request
+    addi t1, t1, 1
+    remu t1, t1, t3
+    addi t2, t2, -1
+    bnez t2, find_open_server
 start_request_done:
     ret
 
 start_request:
-    sw t2, 0(t0)
-    addi t2, t2, 1
-    remu t2, t2, t5
-    sw t2, 0(t1)
-    la t0, request_position
+    addi a4, a4, 1
+    sw a4, 0(a3)
+    sw t1, 0(a0)
+    addi t1, t1, 1
+    remu t1, t1, t3
+    sw t1, 0(t0)
+
     li t1, REQUEST_START_X
     li t2, REQUEST_START_Y
-    sw t1, 0(t0)
-    sw t2, 4(t0)
+    sw t1, 4(a0)
+    sw t2, 8(a0)
     ret
 
-# Move down to the branch, across to the selected server, then down to its queue.
-update_request:
-    la t0, request_target
+# Advance every moving request along its own route.
+update_requests:
+    la t0, request_slots
+    la t6, request_slots_end
+update_request_slot:
     lw t1, 0(t0)
-    bltz t1, update_request_done
+    bltz t1, update_next_slot
 
-    la t2, request_position
-    lw t3, 4(t2)
-    li t4, ROUTE_Y
-    blt t3, t4, request_move_down
+    lw t2, 8(t0)
+    li t3, ROUTE_Y
+    blt t2, t3, request_move_down
 
     slli t1, t1, 2
-    la t4, server_x
-    add t4, t4, t1
-    lw t4, 0(t4)
-    lw t5, 0(t2)
-    blt t5, t4, request_move_right
-    blt t4, t5, request_move_left
+    la t3, server_x
+    add t3, t3, t1
+    lw t3, 0(t3)
+    lw t4, 4(t0)
+    blt t4, t3, request_move_right
+    blt t3, t4, request_move_left
 
-    li t4, QUEUE_Y
-    blt t3, t4, request_move_down
+    li t3, QUEUE_Y
+    blt t2, t3, request_move_down
 
-    la t4, queue_counts
-    add t4, t4, t1
-    lw t5, 0(t4)
-    addi t5, t5, 1
-    sw t5, 0(t4)
+    # Convert the reservation into a queued request and free the movement slot.
+    la t3, reserved_counts
+    add t3, t3, t1
+    lw t4, 0(t3)
+    addi t4, t4, -1
+    sw t4, 0(t3)
+    la t3, queue_counts
+    add t3, t3, t1
+    lw t4, 0(t3)
+    addi t4, t4, 1
+    sw t4, 0(t3)
     li t1, -1
     sw t1, 0(t0)
 
-update_request_done:
+update_next_slot:
+    addi t0, t0, REQUEST_SLOT_SIZE
+    bne t0, t6, update_request_slot
     ret
 
 request_move_down:
-    addi t3, t3, 1
-    sw t3, 4(t2)
-    ret
+    addi t2, t2, 1
+    sw t2, 8(t0)
+    j update_next_slot
 
 request_move_right:
-    addi t5, t5, 1
-    sw t5, 0(t2)
-    ret
+    addi t4, t4, 1
+    sw t4, 4(t0)
+    j update_next_slot
 
 request_move_left:
-    addi t5, t5, -1
-    sw t5, 0(t2)
-    ret
+    addi t4, t4, -1
+    sw t4, 4(t0)
+    j update_next_slot
 
 # Advance each busy server's timer. Empty queues already have a reset timer.
 service_queues:
@@ -347,19 +379,31 @@ queue_draw_done:
     addi sp, sp, 16
     ret
 
-draw_active_request:
-    la t0, request_target
-    lw t1, 0(t0)
-    bltz t1, active_draw_done
+draw_active_requests:
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw s0, 8(sp)
+    sw s1, 4(sp)
 
-    la t0, request_position
-    lw a0, 0(t0)
-    lw a1, 4(t0)
+    la s0, request_slots
+    la s1, request_slots_end
+draw_request_slot:
+    lw t0, 0(s0)
+    bltz t0, draw_next_slot
+
+    lw a0, 4(s0)
+    lw a1, 8(s0)
     li a2, REQUEST_RADIUS
     li a3, REQUEST_COLOR
-    j draw_circle             # Tail-call; preserve the caller's return address.
+    jal ra, draw_circle
 
-active_draw_done:
+draw_next_slot:
+    addi s0, s0, REQUEST_SLOT_SIZE
+    bne s0, s1, draw_request_slot
+    lw ra, 12(sp)
+    lw s0, 8(sp)
+    lw s1, 4(sp)
+    addi sp, sp, 16
     ret
 
 # ------------------------------------------------------------

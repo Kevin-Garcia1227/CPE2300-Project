@@ -6,7 +6,13 @@ folder. MustyV replaces the source editor and assembles the entire file.
 Once the console says `assembled:`, click **Run** and press and release **R**
 to send a request.
 
-Requests move to the servers in round-robin order, skipping full queues.
-Each red dot under a server represents one of its four queue slots in use.
+Up to six requests can travel at once. The router assigns them in round-robin
+order and reserves a queue slot before starting each request. Each server has
+four slots total for incoming and arrived requests. A red dot under a server
+marks a request that has arrived.
+
+Presses wait when all six movement slots are in use. If every server's slots
+are occupied or reserved when assignment is attempted, that request is dropped.
+
 Each server processes its own queue, taking 120 display frames per request.
 The lower stripe is yellow while the server is busy and green when it is idle.
