@@ -1,22 +1,38 @@
 .equ FB,       0x20000000
 .equ PRESENT,  0x21001008
+.equ CLEAR,    0x2100100c
+.equ KEY_HELD, 0x40000028
 .equ WIDTH,  128
 .equ HEIGHT, 96
 
-.equ WHITE,      1
+.equ WHITE,    1
 .equ BLACK,    0
 .equ GREEN,    3
+.equ REQUEST_COLOR, 2
+
+.equ SERVER_COUNT,   3
+.equ MAX_QUEUE,      4
+.equ SERVICE_FRAMES, 120
+
+.equ REQUEST_START_X, 63
+.equ REQUEST_START_Y, 7
+.equ ROUTE_Y,         19
+.equ QUEUE_Y,         85
+.equ REQUEST_RADIUS,  3
+.equ QUEUE_RADIUS,    2
+.equ QUEUE_SPACING,   5
+.equ RECTANGLE_COUNT, 13
 
 .data
 .align 2
 
 # Each rectangle: x, y, width, height, color.
 rectangles:
-    # Request routes
+    # Request routes. Each branch reaches the top of its server.
     .word 25, 19, 77,  1, BLACK
-    .word 25, 19,  1, 20, BLACK
-    .word 63, 13,  1, 26, BLACK
-    .word 101,19,  1, 20, BLACK
+    .word 25, 19,  1, 29, BLACK
+    .word 63, 13,  1, 35, BLACK
+    .word 101,19,  1, 29, BLACK
 
     # Server bodies
     .word 14, 48, 23, 32, BLACK
@@ -30,7 +46,6 @@ rectangles:
     .word 52, 65, 23, 2, GREEN
     .word 90, 55, 23, 2, GREEN
     .word 90, 65, 23, 2, GREEN
-
 
 # Three-pixel-wide, five-pixel-high font.
 # Glyph indices: S=0, E=1, R=2, V=3, space=4, 1=5, 2=6, 3=7.
@@ -49,26 +64,211 @@ labels:
     .byte 0, 1, 2, 3, 1, 2, 4, 6   # SERVER 2
     .byte 0, 1, 2, 3, 1, 2, 4, 7   # SERVER 3
 
+.align 2
+server_x:
+    .word 25, 63, 101
+
+queue_counts:
+    .word 0, 0, 0
+next_server:
+    .word 0
+next_service_server:
+    .word 0
+service_elapsed:
+    .word 0
+r_held:
+    .word 0
+pending_requests:
+    .word 0
+request_target:
+    .word -1                 # Server index, or -1 while the route is idle.
+request_position:
+    .word 0, 0               # x, y
+
 .text
 .globl main
 
 main:
-    # Paint the background.
-    li t0, FB
-    li t1, WIDTH
-    li t2, HEIGHT
-    mul t2, t1, t2
-    li t3, WHITE
+frame_loop:
+    jal ra, poll_request_key
+    jal ra, service_queues
+    jal ra, update_request
+    jal ra, try_start_request
 
-background_loop:
-    sb t3, 0(t0)
-    addi t0, t0, 1
+    jal ra, draw_static_scene
+    jal ra, draw_queued_requests
+    jal ra, draw_active_request
+    jal ra, present_screen
+    j frame_loop
+
+# Count each R/r press once, even while another request is moving.
+poll_request_key:
+    li t0, KEY_HELD
+    lw t1, 0(t0)
+    ori t1, t1, 32            # Fold uppercase ASCII to lowercase.
+    li t2, 114               # ASCII 'r'
+    la t0, r_held
+    bne t1, t2, release_r
+    lw t1, 0(t0)
+    bnez t1, poll_key_done
+    li t1, 1
+    sw t1, 0(t0)
+
+    la t0, pending_requests
+    lw t1, 0(t0)
+    addi t1, t1, 1
+    sw t1, 0(t0)
+poll_key_done:
+    ret
+
+release_r:
+    sw zero, 0(t0)
+    ret
+
+# Take the next pending request when the route is free.
+# Skip full queues and discard the request if all servers are full.
+try_start_request:
+    la t0, request_target
+    lw t1, 0(t0)
+    bgez t1, start_request_done
+
+    la t1, pending_requests
+    lw t2, 0(t1)
+    beqz t2, start_request_done
     addi t2, t2, -1
-    bnez t2, background_loop
+    sw t2, 0(t1)
 
-    # Draw routes, server bodies, and green stripes.
+    la t1, next_server
+    lw t2, 0(t1)
+    la t3, queue_counts
+    li t4, SERVER_COUNT      # Number of servers left to check.
+    li t5, SERVER_COUNT
+find_open_server:
+    slli t6, t2, 2
+    add t6, t3, t6
+    lw t6, 0(t6)
+    slti t6, t6, MAX_QUEUE
+    bnez t6, start_request
+    addi t2, t2, 1
+    remu t2, t2, t5
+    addi t4, t4, -1
+    bnez t4, find_open_server
+start_request_done:
+    ret
+
+start_request:
+    sw t2, 0(t0)
+    addi t2, t2, 1
+    remu t2, t2, t5
+    sw t2, 0(t1)
+    la t0, request_position
+    li t1, REQUEST_START_X
+    li t2, REQUEST_START_Y
+    sw t1, 0(t0)
+    sw t2, 4(t0)
+    ret
+
+# Move down to the branch, across to the selected server, then down to its queue.
+update_request:
+    la t0, request_target
+    lw t1, 0(t0)
+    bltz t1, update_request_done
+
+    la t2, request_position
+    lw t3, 4(t2)
+    li t4, ROUTE_Y
+    blt t3, t4, request_move_down
+
+    slli t1, t1, 2
+    la t4, server_x
+    add t4, t4, t1
+    lw t4, 0(t4)
+    lw t5, 0(t2)
+    blt t5, t4, request_move_right
+    blt t4, t5, request_move_left
+
+    li t4, QUEUE_Y
+    blt t3, t4, request_move_down
+
+    la t4, queue_counts
+    add t4, t4, t1
+    lw t5, 0(t4)
+    addi t5, t5, 1
+    sw t5, 0(t4)
+    li t1, -1
+    sw t1, 0(t0)
+
+update_request_done:
+    ret
+
+request_move_down:
+    addi t3, t3, 1
+    sw t3, 4(t2)
+    ret
+
+request_move_right:
+    addi t5, t5, 1
+    sw t5, 0(t2)
+    ret
+
+request_move_left:
+    addi t5, t5, -1
+    sw t5, 0(t2)
+    ret
+
+# Complete one request every SERVICE_FRAMES frames while queues have work.
+service_queues:
+    la t0, next_service_server
+    lw t1, 0(t0)
+    la t2, queue_counts
+    li t5, SERVER_COUNT
+    li t6, SERVER_COUNT
+find_busy_server:
+    slli t3, t1, 2
+    add t3, t2, t3
+    lw t4, 0(t3)
+    bnez t4, count_service_frame
+    addi t1, t1, 1
+    remu t1, t1, t6
+    addi t5, t5, -1
+    bnez t5, find_busy_server
+    la t2, service_elapsed
+    sw zero, 0(t2)
+    ret
+
+count_service_frame:
+    la t2, service_elapsed
+    lw t5, 0(t2)
+    addi t5, t5, 1
+    li t6, SERVICE_FRAMES
+    bge t5, t6, complete_request
+    sw t5, 0(t2)
+    ret
+
+complete_request:
+    sw zero, 0(t2)
+    addi t4, t4, -1
+    sw t4, 0(t3)
+    addi t1, t1, 1
+    li t6, SERVER_COUNT
+    remu t1, t1, t6
+    sw t1, 0(t0)
+    ret
+
+# Clear each frame so moving requests leave no old pixels behind.
+draw_static_scene:
+    li t0, CLEAR
+    li t1, WHITE
+    sw t1, 0(t0)
+
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw s0, 8(sp)
+    sw s1, 4(sp)
+    sw s2, 0(sp)
+
     la s0, rectangles
-    li s1, 13
+    li s1, RECTANGLE_COUNT
 
 rectangle_loop:
     lw a0, 0(s0)
@@ -81,11 +281,11 @@ rectangle_loop:
     addi s0, s0, 20
     addi s1, s1, -1
     bnez s1, rectangle_loop
-    
+
     la s0, labels
-    li s1, 3
+    li s1, SERVER_COUNT
     li s2, 10
-    
+
 label_loop:
     mv a0, s2
     li a1, 90
@@ -97,40 +297,74 @@ label_loop:
     addi s1, s1, -1
     bnez s1, label_loop
 
-    # show the initial screen
-    jal ra, present_screen
+    lw ra, 12(sp)
+    lw s0, 8(sp)
+    lw s1, 4(sp)
+    lw s2, 0(sp)
+    addi sp, sp, 16
+    ret
 
-    # 3 = whether the current R press has been handled.
+draw_queued_requests:
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw s0, 8(sp)
+    sw s1, 4(sp)
+    sw s2, 0(sp)
 
-    li s3, 0
+    li s0, 0                  # Server index.
 
-keyboard_loop:
-    li t0, KEY_HELD
-    lw t1, 0(t0)
+queue_server_loop:
+    li t0, SERVER_COUNT
+    bge s0, t0, queue_draw_done
 
-    # Convert uppercase ASCII to lowercase for comparison.
-    ori t1, t1, 32
-    li t2, 114                 # ASCII 'r'
-    beq t1, t2, r_pressed
+    slli t0, s0, 2
+    la t1, queue_counts
+    add t1, t1, t0
+    lw s1, 0(t1)              # Number of dots to draw.
+    beqz s1, queue_next_server
 
-    # R is no longer held: allow the next press.
-    li s3, 0
-    j keyboard_loop
+    la t1, server_x
+    add t1, t1, t0
+    lw s2, 0(t1)
+    addi s2, s2, -7           # First dot sits left of the server's center.
 
-r_pressed:
-    # Do not repeatedly draw while R remains held.
-    bnez s3, keyboard_loop
-    li s3, 1
-
-    # Draw the request circle.
-    li a0, 63                  # Center x
-    li a1, 7                   # Center y
-    li a2, 3                   # Radius
-    li a3, 2               # Color
+queue_dot_loop:
+    mv a0, s2
+    li a1, QUEUE_Y
+    li a2, QUEUE_RADIUS
+    li a3, REQUEST_COLOR
     jal ra, draw_circle
 
-    jal ra, present_screen
-    j keyboard_loop
+    addi s2, s2, QUEUE_SPACING
+    addi s1, s1, -1
+    bnez s1, queue_dot_loop
+
+queue_next_server:
+    addi s0, s0, 1
+    j queue_server_loop
+
+queue_draw_done:
+    lw ra, 12(sp)
+    lw s0, 8(sp)
+    lw s1, 4(sp)
+    lw s2, 0(sp)
+    addi sp, sp, 16
+    ret
+
+draw_active_request:
+    la t0, request_target
+    lw t1, 0(t0)
+    bltz t1, active_draw_done
+
+    la t0, request_position
+    lw a0, 0(t0)
+    lw a1, 4(t0)
+    li a2, REQUEST_RADIUS
+    li a3, REQUEST_COLOR
+    j draw_circle             # Tail-call; preserve the caller's return address.
+
+active_draw_done:
+    ret
 
 # ------------------------------------------------------------
 # present_screen
