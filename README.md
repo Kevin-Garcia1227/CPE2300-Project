@@ -8,11 +8,12 @@ to send a request.
 
 Up to six requests can travel at once. The router assigns them in round-robin
 order and reserves a queue slot before starting each request. Each server has
-four slots total for incoming and arrived requests. A red dot under a server
-marks a request that has arrived.
+four slots total for incoming and arrived requests. Hollow red dots mark
+reservations. They fill in as requests arrive.
 
 Presses wait when all six movement slots are in use. If every server's slots
-are occupied or reserved when assignment is attempted, that request is dropped.
+are occupied or reserved when assignment is attempted, the `DROPPED` counter
+in the upper-left corner increases.
 
 Each server processes its own queue, taking 120 display frames per request.
 The lower stripe is yellow while the server is busy and green when it is idle.

@@ -24,6 +24,7 @@
 .equ QUEUE_RADIUS,    2
 .equ QUEUE_SPACING,   5
 .equ RECTANGLE_COUNT, 10
+.equ DIGIT_ZERO,      8
 
 .data
 .align 2
@@ -47,21 +48,33 @@ rectangles:
     .word 90, 55, 23, 2, GREEN
 
 # Three-pixel-wide, five-pixel-high font.
-# Glyph indices: S=0, E=1, R=2, V=3, space=4, 1=5, 2=6, 3=7.
+# Glyph indices: S=0, E=1, R=2, V=3, space=4, D=5, O=6, P=7, digits=8..17.
 font:
     .byte 7, 4, 7, 1, 2       # S
     .byte 7, 4, 6, 4, 7       # E
     .byte 6, 5, 6, 5, 5       # R
     .byte 5, 5, 5, 5, 2       # V
     .byte 0, 0, 0, 0, 0       # space
+    .byte 6, 5, 5, 5, 6       # D
+    .byte 7, 5, 5, 5, 7       # O
+    .byte 6, 5, 6, 4, 4       # P
+    .byte 2, 5, 5, 5, 2       # 0
     .byte 2, 6, 2, 2, 7       # 1
     .byte 6, 1, 2, 4, 7       # 2
     .byte 6, 1, 2, 1, 6       # 3
+    .byte 5, 5, 7, 1, 1       # 4
+    .byte 7, 4, 6, 1, 6       # 5
+    .byte 3, 4, 7, 5, 7       # 6
+    .byte 7, 1, 2, 2, 2       # 7
+    .byte 7, 5, 7, 5, 7       # 8
+    .byte 7, 5, 7, 1, 6       # 9
 
 labels:
-    .byte 0, 1, 2, 3, 1, 2, 4, 5   # SERVER 1
-    .byte 0, 1, 2, 3, 1, 2, 4, 6   # SERVER 2
-    .byte 0, 1, 2, 3, 1, 2, 4, 7   # SERVER 3
+    .byte 0, 1, 2, 3, 1, 2, 4, DIGIT_ZERO+1   # SERVER 1
+    .byte 0, 1, 2, 3, 1, 2, 4, DIGIT_ZERO+2   # SERVER 2
+    .byte 0, 1, 2, 3, 1, 2, 4, DIGIT_ZERO+3   # SERVER 3
+dropped_label:
+    .byte 5, 2, 6, 7, 7, 1, 5                 # DROPPED
 
 .align 2
 server_x:
@@ -78,6 +91,8 @@ service_elapsed:
 r_held:
     .word 0
 pending_requests:
+    .word 0
+dropped_requests:
     .word 0
 
 # Six movement slots. Each holds a server index (-1 if free), x, and y.
@@ -102,8 +117,9 @@ frame_loop:
     jal ra, try_start_request
 
     jal ra, draw_static_scene
-    jal ra, draw_server_status
     jal ra, draw_active_requests
+    jal ra, draw_server_status
+    jal ra, draw_drop_counter
     jal ra, present_screen
     j frame_loop
 
@@ -171,6 +187,13 @@ find_open_server:
     remu t1, t1, t3
     addi t2, t2, -1
     bnez t2, find_open_server
+
+    # All servers are full. Keep the displayed count monotonic on overflow.
+    la t0, dropped_requests
+    lw t1, 0(t0)
+    addi t1, t1, 1
+    beqz t1, start_request_done
+    sw t1, 0(t0)
 start_request_done:
     ret
 
@@ -306,6 +329,7 @@ label_loop:
     mv a0, s2
     li a1, 90
     mv a2, s0
+    li a3, 8
     jal ra, draw_label
 
     addi s0, s0, 8
@@ -320,13 +344,14 @@ label_loop:
     addi sp, sp, 16
     ret
 
-# Draw each server's lower status stripe and queued request dots.
+# Draw each server's lower status stripe, arrived dots, and reservation rings.
 draw_server_status:
-    addi sp, sp, -16
-    sw ra, 12(sp)
-    sw s0, 8(sp)
-    sw s1, 4(sp)
-    sw s2, 0(sp)
+    addi sp, sp, -32
+    sw ra, 28(sp)
+    sw s0, 24(sp)
+    sw s1, 20(sp)
+    sw s2, 16(sp)
+    sw s3, 12(sp)
 
     li s0, 0                  # Server index.
 
@@ -337,7 +362,12 @@ queue_server_loop:
     slli t0, s0, 2
     la t1, queue_counts
     add t1, t1, t0
-    lw s1, 0(t1)              # Number of dots to draw.
+    lw s1, 0(t1)              # Number of arrived requests.
+
+    la t1, reserved_counts
+    add t1, t1, t0
+    lw s3, 0(t1)
+    add s3, s3, s1            # Number of occupied slots to draw.
 
     la t1, server_x
     add t1, t1, t0
@@ -353,7 +383,7 @@ queue_server_loop:
 draw_status_stripe:
     jal ra, draw_rectangle
 
-    beqz s1, queue_next_server
+    beqz s3, queue_next_server
     addi s2, s2, -7           # First dot sits left of the server's center.
 
 queue_dot_loop:
@@ -363,19 +393,65 @@ queue_dot_loop:
     li a3, REQUEST_COLOR
     jal ra, draw_circle
 
-    addi s2, s2, QUEUE_SPACING
+    beqz s1, hollow_queue_dot
     addi s1, s1, -1
-    bnez s1, queue_dot_loop
+    j next_queue_dot
+
+hollow_queue_dot:
+    mv a0, s2
+    li a1, QUEUE_Y
+    li a2, 1
+    li a3, WHITE
+    jal ra, draw_circle
+
+next_queue_dot:
+    addi s2, s2, QUEUE_SPACING
+    addi s3, s3, -1
+    bnez s3, queue_dot_loop
 
 queue_next_server:
     addi s0, s0, 1
     j queue_server_loop
 
 queue_draw_done:
+    lw ra, 28(sp)
+    lw s0, 24(sp)
+    lw s1, 20(sp)
+    lw s2, 16(sp)
+    lw s3, 12(sp)
+    addi sp, sp, 32
+    ret
+
+draw_drop_counter:
+    addi sp, sp, -16
+    sw ra, 12(sp)
+
+    li a0, 3
+    li a1, 2
+    la a2, dropped_label
+    li a3, 7
+    jal ra, draw_label
+
+    # Build the decimal glyphs backward. A 32-bit count needs at most 10.
+    la t0, dropped_requests
+    lw t0, 0(t0)
+    li t1, 10
+    addi a2, sp, 10
+    li a3, 0
+drop_counter_digit:
+    remu t2, t0, t1
+    addi t2, t2, DIGIT_ZERO
+    addi a2, a2, -1
+    sb t2, 0(a2)
+    addi a3, a3, 1
+    divu t0, t0, t1
+    bnez t0, drop_counter_digit
+
+    li a0, 3
+    li a1, 8
+    jal ra, draw_label
+
     lw ra, 12(sp)
-    lw s0, 8(sp)
-    lw s1, 4(sp)
-    lw s2, 0(sp)
     addi sp, sp, 16
     ret
 
@@ -486,9 +562,8 @@ circle_next:
 circle_done:
     ret
 
+# draw_label(a0=x, a1=y, a2=glyph indices, a3=character count)
 draw_label:
-    li a3, 8
-
 label_character:
     lbu t0, 0(a2)
     li t1, 5
