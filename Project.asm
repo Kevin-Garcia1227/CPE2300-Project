@@ -14,6 +14,7 @@
 .equ SERVER_COUNT,   3
 .equ MAX_QUEUE,      4
 .equ SERVICE_FRAMES, 120
+.equ BURST_SIZE,     20
 .equ REQUEST_SLOT_SIZE, 12
 
 .equ REQUEST_START_X, 63
@@ -88,7 +89,7 @@ next_server:
     .word 0
 service_elapsed:
     .word 0, 0, 0            # Elapsed processing frames for each server.
-r_held:
+held_request_key:
     .word 0
 pending_requests:
     .word 0
@@ -123,27 +124,33 @@ frame_loop:
     jal ra, present_screen
     j frame_loop
 
-# Count each R/r press once, even while another request is moving.
+# Add one request for R or a batch for B, once per press.
 poll_request_key:
     li t0, KEY_HELD
     lw t1, 0(t0)
     ori t1, t1, 32            # Fold uppercase ASCII to lowercase.
+    la t0, held_request_key
+    lw t2, 0(t0)
+    beq t1, t2, poll_key_done
+
     li t2, 114               # ASCII 'r'
-    la t0, r_held
-    bne t1, t2, release_r
-    lw t1, 0(t0)
-    bnez t1, poll_key_done
-    li t1, 1
+    li t3, 1
+    beq t1, t2, submit_requests
+    li t2, 98                # ASCII 'b'
+    bne t1, t2, release_request_key
+    li t3, BURST_SIZE
+
+submit_requests:
     sw t1, 0(t0)
 
     la t0, pending_requests
     lw t1, 0(t0)
-    addi t1, t1, 1
+    add t1, t1, t3
     sw t1, 0(t0)
 poll_key_done:
     ret
 
-release_r:
+release_request_key:
     sw zero, 0(t0)
     ret
 
@@ -164,7 +171,7 @@ find_free_slot:
     ret
 
 assign_request:
-    # Consume the press even if all three servers are full.
+    # Consume one pending request even if all three servers are full.
     addi t1, t1, -1
     sw t1, 0(t0)
 
