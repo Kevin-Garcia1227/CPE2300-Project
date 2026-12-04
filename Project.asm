@@ -9,6 +9,7 @@
 .equ BLACK,    0
 .equ GREEN,    3
 .equ YELLOW,   5
+.equ OFFLINE_COLOR, 2
 .equ REQUEST_COLOR, 2
 
 .equ SERVER_COUNT,   3
@@ -81,6 +82,8 @@ dropped_label:
 server_x:
     .word 25, 63, 101
 
+server_down:
+    .word 0, 0, 0            # One flag per server. All start online.
 queue_counts:
     .word 0, 0, 0
 reserved_counts:
@@ -89,7 +92,7 @@ next_server:
     .word 0
 service_elapsed:
     .word 0, 0, 0            # Elapsed processing frames for each server.
-held_request_key:
+held_control_key:
     .word 0
 pending_requests:
     .word 0
@@ -111,7 +114,7 @@ request_slots_end:
 
 main:
 frame_loop:
-    jal ra, poll_request_key
+    jal ra, poll_controls
     # Process existing requests before adding arrivals for this frame.
     jal ra, service_queues
     jal ra, update_requests
@@ -124,12 +127,12 @@ frame_loop:
     jal ra, present_screen
     j frame_loop
 
-# Add one request for R or a batch for B, once per press.
-poll_request_key:
+# Add requests with R or B, or toggle servers with 1 through 3.
+poll_controls:
     li t0, KEY_HELD
     lw t1, 0(t0)
     ori t1, t1, 32            # Fold uppercase ASCII to lowercase.
-    la t0, held_request_key
+    la t0, held_control_key
     lw t2, 0(t0)
     beq t1, t2, poll_key_done
 
@@ -137,8 +140,21 @@ poll_request_key:
     li t3, 1
     beq t1, t2, submit_requests
     li t2, 98                # ASCII 'b'
-    bne t1, t2, release_request_key
     li t3, BURST_SIZE
+    beq t1, t2, submit_requests
+
+    addi t2, t1, -49          # ASCII '1' maps to server index 0.
+    li t3, SERVER_COUNT
+    bgeu t2, t3, release_control_key
+
+    sw t1, 0(t0)
+    slli t2, t2, 2
+    la t0, server_down
+    add t0, t0, t2
+    lw t1, 0(t0)
+    xori t1, t1, 1
+    sw t1, 0(t0)
+    ret
 
 submit_requests:
     sw t1, 0(t0)
@@ -150,12 +166,12 @@ submit_requests:
 poll_key_done:
     ret
 
-release_request_key:
+release_control_key:
     sw zero, 0(t0)
     ret
 
 # Wait for a free movement slot, then assign the next pending request.
-# Skip servers whose queue slots are all occupied or reserved.
+# Skip offline servers and servers whose queue slots are all taken.
 try_start_request:
     la t0, pending_requests
     lw t1, 0(t0)
@@ -171,7 +187,7 @@ find_free_slot:
     ret
 
 assign_request:
-    # Consume one pending request even if all three servers are full.
+    # Consume one pending request even if no server can accept it.
     addi t1, t1, -1
     sw t1, 0(t0)
 
@@ -182,20 +198,26 @@ assign_request:
     la t4, queue_counts
     la t5, reserved_counts
     li a1, MAX_QUEUE
+    la a5, server_down
 find_open_server:
     slli t6, t1, 2
+    add a2, a5, t6
+    lw a2, 0(a2)
+    bnez a2, try_next_server
+
     add a2, t4, t6
     lw a2, 0(a2)
     add a3, t5, t6
     lw a4, 0(a3)
     add a2, a2, a4
     blt a2, a1, start_request
+try_next_server:
     addi t1, t1, 1
     remu t1, t1, t3
     addi t2, t2, -1
     bnez t2, find_open_server
 
-    # All servers are full. Keep the displayed count monotonic on overflow.
+    # No online server has space. Saturate the drop counter on overflow.
     la t0, dropped_requests
     lw t1, 0(t0)
     addi t1, t1, 1
@@ -275,13 +297,17 @@ request_move_left:
     sw t4, 4(t0)
     j update_next_slot
 
-# Advance each busy server's timer. Empty queues already have a reset timer.
+# Advance each online, busy server's timer. Offline timers stay paused.
 service_queues:
     la t0, queue_counts
     la t1, service_elapsed
+    la t6, server_down
     li t2, SERVER_COUNT
     li t3, SERVICE_FRAMES
 service_server_loop:
+    lw t4, 0(t6)
+    bnez t4, service_next_server
+
     lw t4, 0(t0)
     beqz t4, service_next_server
     lw t5, 0(t1)
@@ -297,6 +323,7 @@ save_service_timer:
 service_next_server:
     addi t0, t0, 4
     addi t1, t1, 4
+    addi t6, t6, 4
     addi t2, t2, -1
     bnez t2, service_server_loop
     ret
@@ -380,10 +407,16 @@ queue_server_loop:
     add t1, t1, t0
     lw s2, 0(t1)
 
+    la t1, server_down
+    add t1, t1, t0
+    lw t2, 0(t1)
+
     addi a0, s2, -11          # Left edge of the server.
     li a1, 65                 # Lower stripe.
     li a2, 23
     li a3, 2
+    li a4, OFFLINE_COLOR
+    bnez t2, draw_status_stripe
     li a4, GREEN
     beqz s1, draw_status_stripe
     li a4, YELLOW
